@@ -1,162 +1,409 @@
-import serial
-import time 
-from banco import Banco
-import threading
 
-# 1 - configurações inicias
-PORTA = "COM5"
-VELOCIDADE = 9600
-aluno = "Henrique Oliveira"
-# intervalo entre as consultas de MySQL (segundos)
-INTERVALO = 0.5
-# Parar a Thread
-parar = threading.Event()
-aguardando_opcao_7 = False
-bd = Banco()
+import serial       # Biblioteca para comunicação serial (USB) com o Arduino
+import time         # Biblioteca para pausas e controle de tempo (sleep)
+from banco import Banco  # Importa a classe Banco responsável pela conexão com o MySQL
+import threading    # Biblioteca para rodar tarefas simultâneas (threads em segundo plano)
+
+# 1 - CONFIGURAÇÕES INICIAIS E VARIÁVEIS GLOBAIS
+
+PORTA = "COM5"          # Porta USB onde o Arduino está conectado
+VELOCIDADE = 9600       # Taxa de transmissão (baud rate) - deve ser igual à do Arduino
+aluno = "Henrique Oliveira"         # Identificador do aluno no banco de dados
+INTERVALO = 2.0         # Tempo de espera (em segundos) entre consultas no MySQL
+
+parar = threading.Event()   # Sinalizador para encerrar as threads de forma segura
+aguardando_opcao_7 = False  # Trava que pausa a leitura serial de fundo durante leitura manual
+bd = Banco()                # Instancia o objeto do banco de dados
+
+# 2 - FUNÇÕES DE COMUNICAÇÃO COM O ARDUINO E BANCO
 
 def enviar_arduino(arduino, comando):
-    #validação
-    if comando not in ("0","1"):
+    if comando not in ("0", "1"):
         raise ValueError("Comando Inválido")
-    arduino.write(comando.encode())
+    arduino.write(f"{comando}\n".encode('utf-8'))  # Adiciona '\n' para o readStringUntil()
+
+def enviar_mensagem_lcd(arduino, linha1, linha2=""):
+    # Limita a 16 caracteres para caber no display 16x2
+    l1 = linha1[:16]
+    l2 = linha2[:16]
+    pacote = f"MSG:{l1}|{l2}\n"
+    arduino.write(pacote.encode('utf-8'))
 
 def verificar_banco(arduino):
     ultimo_estado = None
+    ultima_mensagem = None  # Armazena o último estado enviado para evitar envios repetidos
     while not parar.is_set():
         try:
-            estado = bd.listar(aluno,"leds")
-            #verificação de estado valido
-            if estado in ("0","1"):
+            estado = bd.listar(aluno, "leds")  # Consulta o estado atual do aluno no MySQL
+            if estado in ("0", "1"):
+                # Só envia comando ao Arduino se o estado no banco tiver mudado
                 if estado != ultimo_estado:
-                    #envio o comando
-                    enviar_arduino(arduino,estado) 
-                    #Grava o ultimo estado
-                    ultimo_estado =  estado
+                    enviar_arduino(arduino, estado)
+                    ultimo_estado = estado
+
+            mensagem = bd.listar(aluno, "lcd")
+
+            if mensagem is not None and mensagem != ultima_mensagem:
+
+                partes = mensagem.split("|", 1)
+                l1 = partes[0]
+                l2 = partes[1] if len(partes) > 1 else ""
+
+                enviar_mensagem_lcd(arduino,l1, l2)
+                ultima_mensagem = mensagem
+
         except Exception as erro:
             print(f"Erro no MySQL => {erro}")
-        parar.wait(INTERVALO)
+        parar.wait(INTERVALO)  # Aguarda o intervalo configurado antes da próxima consulta
 
 def ler_serial(arduino):
     while not parar.is_set():
-        # Só lê em segundo plano se NÃO estiver dentro da opção 7
+        # Só lê em segundo plano se nenhuma função manual de RFID estiver ativa
         if not aguardando_opcao_7:
             try:
-                if arduino.in_waiting > 0:
+                if arduino.in_waiting > 0:  # Verifica se há dados chegando pela porta USB
                     linha = arduino.readline().decode('utf-8', errors='ignore').strip()
                     if linha.startswith("RFID:"):
-                        uid = linha.split(":")[1]
+                        # Pega apenas o código após 'RFID:' (índice 1)
+                        uid = linha.split(":")[1].strip()
                         print(f"\n[ARDUINO] Cartão RFID detectado: {uid}")
                         bd.inserir_atualizar(aluno, uid, "rfid")
             except Exception as erro:
                 print(f"Erro na leitura Serial/RFID => {erro}")
-        parar.wait(0.1)
+        parar.wait(0.1)  # Pequena pausa para não sobrecarregar o processador
+
+# 3 - FUNÇÕES DE CONTROLE VIA CARTÃO RFID
+
+def ler_cartao_rfid(arduino, acao_led):
+    global aguardando_opcao_7
+    aguardando_opcao_7 = True  # Pausa a thread 'ler_serial' para evitar conflito na USB
+    time.sleep(0.2)            # Aguarda 200ms para garantir que a thread pausou
+    
+    texto_acao = "acender" if acao_led == "1" else "apagar"
+    print(f"\nAproxime o cartão do leitor para {texto_acao} o SEU LED...")
+    
+    arduino.reset_input_buffer()  # Limpa leituras antigas acumuladas no buffer da USB
+    
+    try:
+        cartao_lido = False
+        while not cartao_lido and not parar.is_set():
+            if arduino.in_waiting > 0:
+                linha = arduino.readline().decode('utf-8', errors='ignore').strip()
+                if linha.startswith("RFID:"):
+                    uid = linha.split(":")[1].strip()
+                    print(f"Cartão lido com sucesso! UID: {uid}")
+                    
+                    # 1. Salva o UID do cartão no banco
+                    bd.inserir_atualizar(aluno, uid, "rfid")
+                    # 2. Atualiza o estado do seu LED no banco ('1' ou '0')
+                    alterar(acao_led)
+                    # 3. Envia direto para o Arduino para resposta imediata
+                    enviar_arduino(arduino, acao_led)
+                    
+                    cartao_lido = True
+            time.sleep(0.1)
+    finally:
+        # Libera a thread 'ler_serial' mesmo se ocorrer algum erro
+        aguardando_opcao_7 = False
+
+def controlar_todos_com_rfid(arduino, estado):
+    if estado not in ("0", "1"):
+        print("Estado inválido! Use '1' para acender ou '0' para apagar.")
+        return
+
+    global aguardando_opcao_7
+    aguardando_opcao_7 = True
+    time.sleep(0.2)  # Garante que a thread 'ler_serial' já pausou
+    
+    acao = "acender" if estado == "1" else "apagar"
+    print(f"\nAproxime o cartão RFID do leitor para {acao} TODOS os LEDs...")
+    
+    arduino.reset_input_buffer()  # Descarta leituras antigas da porta serial
+    
+    try:
+        while not parar.is_set():
+            if arduino.in_waiting > 0:
+                linha = arduino.readline().decode('utf-8', errors='ignore').strip()
+                if linha.startswith("RFID:"):
+                    uid = linha.split(":")[1].strip()
+                    print(f"Cartão lido com sucesso! UID: {uid}")
+                    
+                    # 1. Registra o UID do cartão lido na tabela 'rfid'
+                    bd.inserir_atualizar(aluno, uid, "rfid")
+                    # 2. Atualiza o estado de todos os alunos na tabela 'leds'
+                    bd.alterar_todos(estado, "leds")
+                    break
+            time.sleep(0.1)
+    finally:
+        # Libera a thread 'ler_serial' para voltar a operar em segundo plano
+        aguardando_opcao_7 = False
+
+# 4 - INTERFACE DO USUÁRIO (MENU) E FLUXO PRINCIPAL
 
 def menu():
-    print("-=-" * 10, "MENU", "-=-" * 10)
-    print("1 - Ligar o meu LED")
-    print("2 - Desligar o meu LED")
-    print("3 - Consultar Estado")
-    print("4 - Acender todos os LEDs ")
-    print("5 - Apagar todos os LEDs ")
-    print("6 - Alterar LED de um aluno específico")
-    print("7 - leitura de cartão rfid")
-    print("8 - Encerrar programa.")
+    print("\n" + "-=-" * 10, "MENU", "-=-" * 10)
+    print("1  - Ligar o meu LED")
+    print("2  - Desligar o meu LED")
+    print("3  - Consultar Estado")
+    print("4  - Acender todos os LEDs")
+    print("5  - Apagar todos os LEDs")
+    print("6  - Alterar LED de um aluno específico")
+    print("7  - Acender o meu LED com cartão RFID")
+    print("8  - Apagar o meu LED com cartão RFID")
+    print("9  - Acender TODOS os LEDs com cartão RFID")
+    print("10 - Apagar TODOS os LEDs com cartão RFID")
+    print("11 - Mensagem LCD.")
+    print("12 - Encerrando o programa.")
     return input("Escolha uma opção: ")
 
 def alterar(estado):
     print(f"estado {estado}")
-    bd.inserir_atualizar(aluno,estado,"leds")
-        
+    bd.inserir_atualizar(aluno, estado, "leds")
+
 def principal():
     global aguardando_opcao_7
+
+    # Garante que as tabelas existem no banco e cria o registro inicial do aluno se necessário
     bd.criar_tabela()
-    # consulta inicial
     estado_inicial = bd.listar(aluno, "leds")
     if estado_inicial is None:
         bd.inserir_atualizar(aluno, "0", "leds")
+        
+    # Abre a conexão serial com o Arduino e aguarda 2s para reinicialização da placa
     arduino = serial.Serial(PORTA, VELOCIDADE, timeout=1)
     time.sleep(2)
-    # criar Thread
-    thread_banco = threading.Thread(target=verificar_banco, args=(arduino,)) 
-    # iniciar thread
+    
+    # Cria e inicia as duas threads paralelas (monitoramento do banco e leitura serial)
+    thread_banco = threading.Thread(target=verificar_banco, args=(arduino,))
     thread_banco.start()
 
     thread_serial = threading.Thread(target=ler_serial, args=(arduino,))
     thread_serial.start()
 
+# Inicia um bloco protegido para garantir que, mesmo se ocorrer um erro ou interrupção (Ctrl+C),
+    # o programa encerre as threads e feche a porta USB corretamente no bloco 'finally'
     try:
+        # Loop infinito que mantém o menu rodando até o usuário escolher a opção de sair ("11")
         while True:
+            # Exibe o menu no terminal e aguarda o usuário digitar a opção desejada
             comando = menu()
+            
+            # Estrutura condicional (match/case) que direciona o fluxo conforme o número digitado
             match comando:
                 case "1":
+                    # Atualiza o estado do LED apenas do seu aluno para '1' (ligado) no banco
                     alterar('1')
+                    
                 case "2":
+                    # Atualiza o estado do LED apenas do seu aluno para '0' (desligado) no banco
                     alterar('0')
+                    
                 case "3":
+                    # Busca no banco de dados o estado atual do seu LED e exibe na tela
                     estado = bd.listar(aluno, "leds")
                     print(f"Estado atual do LED: {estado}")
+                    
                 case "4":
+                    # Atualiza o estado de TODOS os alunos cadastrados na tabela 'leds' para '1'
                     bd.alterar_todos('1', "leds")
+                    
                 case "5":
+                    # Atualiza o estado de TODOS os alunos cadastrados na tabela 'leds' para '0'
                     bd.alterar_todos('0', "leds")
+                    
                 case "6":
+                    # Solicita o nome de um aluno específico e o novo estado desejado
                     aluno_alvo = input("Digite o nome exato do aluno alvo: ")
-
                     novo_estado = input("Digite 1 para Ligar ou 0 para Desligar: ")
                     
+                    # Valida se foi digitado apenas '0' ou '1' antes de enviar ao banco
                     if novo_estado in ("0", "1"):
                         bd.alterar_especifico(aluno_alvo, novo_estado, "leds")
                     else:
                         print("Estado inválido! Use apenas 0 ou 1.")
+                        
                 case "7":
-                        aguardando_opcao_7 = True
-                        print("\nAproxime o cartão do leitor para alternar o LED")
-
-                        arduino.reset_input_buffer()
-
-                        cartao_lido = False
-
-                        while not cartao_lido:
-                            if arduino.in_waiting > 0:
-                                linha = arduino.readline().decode(
-                                    'utf-8', errors='ignore'
-                                ).strip()
-
-                                if linha.startswith("RFID:"):
-                                    uid = linha.split(":")[1]
-
-                                    print(f"Cartão lido com sucesso! UID: {uid}")
-
-                                    # Registra o UID do cartão
-                                    bd.inserir_atualizar(aluno, uid, "rfid")
-
-                                    # Consulta o estado atual do LED
-                                    estado_atual = bd.listar(aluno, "leds")
-
-                                    # Inverte o estado
-                                    if estado_atual == "1":
-                                        alterar('0')
-                                        print("LED DESLIGADO!")
-
-                                    elif estado_atual == "0":
-                                        alterar('1')
-                                        print("LED LIGADO!")
-
-                                    cartao_lido = True
-
-                            time.sleep(0.1)
-
-                        aguardando_opcao_7 = False
+                    # Chama a função para aguardar o cartão RFID e acender ('1') apenas o seu LED
+                    ler_cartao_rfid(arduino, '1')
+                    
                 case "8":
+                    # Chama a função para aguardar o cartão RFID e apagar ('0') apenas o seu LED
+                    ler_cartao_rfid(arduino, '0')
+                    
+                case "9":
+                    # Chama a função para aguardar o cartão RFID e acender ('1') TODOS os LEDs
+                    controlar_todos_com_rfid(arduino, '1')
+                    
+                case "10":
+                    # Chama a função para aguardar o cartão RFID e apagar ('0') TODOS os LEDs
+                    controlar_todos_com_rfid(arduino, '0')
+
+                case "11":
+                    l1 = input("Digite a Linha 1 - máx 16 letras: ")
+                    l2 = input("Digite a Linha 2 - máx 16 letras: ")
+
+                    pacote_banco = f"{l1}|{l2}"
+                    bd.inserir_atualizar(aluno, pacote_banco, "lcd")
+
+                    enviar_mensagem_lcd(arduino, l1, l2)
+                    print("Mensagem enviada ao LCD!")
+
+                case "12":
+                    # Exibe mensagem de despedida e usa 'break' para sair do loop 'while True'
                     print("Encerrando o programa")
                     break
+                    
                 case _:
+                    # Caso padrão: executado se o usuário digitar qualquer valor diferente de 1 a 11
                     print("Opção inválida!")
 
+    # O bloco 'finally' sempre é executado ao sair do 'try', garantindo a limpeza dos recursos
     finally:
-        parar.set()
-        arduino.close()
+        parar.set()       # Ativa o evento de parada para encerrar as threads em segundo plano
+        arduino.close()   # Libera a porta serial (COM5) para não ficar travada no sistema operacional
         print("Encerrando Thread")
 
+# Verifica se este arquivo está sendo executado diretamente (e não importado como módulo)
 if __name__ == "__main__":
-    principal()
+    principal()  # Inicia a execução do programa chamando a função principal
+
+
+******************************************************************************************************************************************************************************
+// =====================================================================
+// 1. IMPORTAÇÃO DAS BIBLIOTECAS
+// =====================================================================
+#include <SPI.h>               // Habilita o protocolo de comunicação SPI (usado pelo leitor RFID)
+#include <MFRC522.h>           // Fornece os comandos para controlar o módulo leitor RFID MFRC522
+#include <Wire.h>              // Habilita o protocolo de comunicação I2C (usado pelo display LCD)
+#include <LiquidCrystal_I2C.h> // Fornece os comandos para escrever no display LCD 16x2 via I2C
+
+// =====================================================================
+// 2. DEFINIÇÃO DOS PINOS E INSTÂNCIA DOS OBJETOS
+// =====================================================================
+#define PINO_SS 10   // Define o pino digital 10 como SDA/SS (seleção de escravo) do módulo RFID
+#define PINO_RST 9   // Define o pino digital 9 como RST (reset) do módulo RFID
+#define PINO_LED 7   // Define o pino digital 7 onde o LED físico está conectado
+
+// Cria o objeto 'rfid' informando os pinos de controle configurados acima
+MFRC522 rfid(PINO_SS, PINO_RST);
+
+// Cria o objeto 'lcd' informando o endereço I2C (0x27 ou 0x3F), 16 colunas e 2 linhas
+LiquidCrystal_I2C lcd(0x27, 16, 2);
+
+// =====================================================================
+// 3. CONFIGURAÇÃO INICIAL (EXECUTA UMA ÚNICA VEZ AO LIGAR O ARDUINO)
+// =====================================================================
+void setup() {
+  Serial.begin(9600);           // Inicia a comunicação USB com o PC a 9600 bps (mesma taxa do Python)
+  Serial.setTimeout(50);        // Define tempo limite de 50ms para leitura de texto (evita travamentos)
+  
+  SPI.begin();                  // Inicia o barramento SPI para conversar com o leitor RFID
+  rfid.PCD_Init();              // Inicializa o chip do leitor RFID MFRC522
+
+  pinMode(PINO_LED, OUTPUT);    // Configura o pino 7 (LED) como saída de energia
+  digitalWrite(PINO_LED, LOW);  // Garante que o LED comece apagado (0V)
+
+  lcd.init();                   // Inicializa o circuito interno do display LCD
+  lcd.backlight();              // Liga a luz de fundo (backlight) do display
+  atualizarLCD("LED: APAGADO", "Aguardando..."); // Exibe a mensagem inicial na tela
+}
+
+// =====================================================================
+// 4. FUNÇÃO AUXILIAR PARA ATUALIZAR O DISPLAY LCD
+// =====================================================================
+void atualizarLCD(String linha1, String linha2) {
+  lcd.clear();                          // Apaga qualquer texto anterior da tela do LCD
+  
+  lcd.setCursor(0, 0);                  // Posiciona o cursor na Coluna 0, Linha 0 (linha de cima)
+  lcd.print(linha1.substring(0, 16));   // Escreve o texto cortando no máximo em 16 caracteres
+  
+  lcd.setCursor(0, 1);                  // Posiciona o cursor na Coluna 0, Linha 1 (linha de baixo)
+  lcd.print(linha2.substring(0, 16));   // Escreve o texto cortando no máximo em 16 caracteres
+}
+
+// =====================================================================
+// 5. LOOP PRINCIPAL (EXECUTA CONTINUAMENTE ENQUANTO ESTIVER LIGADO)
+// =====================================================================
+void loop() {
+  
+  // -------------------------------------------------------------------
+  // ETAPA A: RECEBE COMANDOS E MENSAGENS ENVIADOS PELO PYTHON VIA USB
+  // -------------------------------------------------------------------
+  // Verifica se chegou algum dado na porta serial vindo do computador
+  if (Serial.available() > 0) {
+    
+    // Lê todos os caracteres até encontrar uma quebra de linha ('\n')
+    String comando = Serial.readStringUntil('\n');
+    comando.trim(); // Remove espaços em branco extras ou caracteres invisíveis (\r) nas pontas
+
+    // Caso 1: O Python enviou "1" para ligar o LED
+    if (comando == "1") {
+      digitalWrite(PINO_LED, HIGH);                  // Envia 5V para acender o LED
+      atualizarLCD("LED: ACESO", "Status: LIGADO");  // Atualiza o LCD com o novo status
+    } 
+    // Caso 2: O Python enviou "0" para desligar o LED
+    else if (comando == "0") {
+      digitalWrite(PINO_LED, LOW);                   // Corta a energia (0V) para apagar o LED
+      atualizarLCD("LED: APAGADO", "Status: DESLIG."); // Atualiza o LCD com o novo status
+    }
+    // Caso 3: O Python enviou uma mensagem personalizada ("MSG:Linha 1|Linha 2")
+    else if (comando.startsWith("MSG:")) {
+      
+      // Corta os 4 primeiros caracteres ("MSG:") e guarda apenas o conteúdo da mensagem
+      String conteudo = comando.substring(4);
+      
+      // Procura em qual posição está o caractere '|' que separa a linha 1 da linha 2
+      int separador = conteudo.indexOf('|');
+
+      // Se encontrou o separador '|' (resultado diferente de -1)
+      if (separador != -1) {
+        String l1 = conteudo.substring(0, separador);   // Pega o texto antes do '|' (Linha 1)
+        String l2 = conteudo.substring(separador + 1);  // Pega o texto depois do '|' (Linha 2)
+        atualizarLCD(l1, l2);                           // Exibe as duas linhas no LCD
+      } else {
+        // Se o usuário não usou '|', escreve a mensagem inteira na primeira linha
+        atualizarLCD(conteudo, "");
+      }
+    }
+  }
+
+  // -------------------------------------------------------------------
+  // ETAPA B: LEITURA DO CARTÃO RFID E ENVIO DO CÓDIGO PARA O PYTHON
+  // -------------------------------------------------------------------
+  // Verifica se há um cartão encostado no leitor E se consegue ler o número de série dele.
+  // Se NÃO houver cartão, o 'return' encerra esta volta do loop e recomeça imediatamente.
+  if (!rfid.PICC_IsNewCardPresent() || !rfid.PICC_ReadCardSerial()) {
+    return;
+  }
+
+  // Variável que vai montar o código único (UID) do cartão em formato texto
+  String uid = "";
+  
+  // Percorre cada byte que compõe o código do cartão (geralmente 4 bytes)
+  for (byte i = 0; i < rfid.uid.size; i++) {
+    // Se o valor hexadecimal tiver apenas 1 dígito (menor que 16), adiciona um '0' na frente
+    if (rfid.uid.uidByte[i] < 0x10) {
+      uid += "0";
+    }
+    // Converte o byte numérico para texto em Hexadecimal (HEX) e junta na variável 'uid'
+    uid += String(rfid.uid.uidByte[i], HEX);
+  }
+  
+  uid.toUpperCase(); // Transforma todas as letras do código em MAIÚSCULAS (ex: "a3f9" -> "A3F9")
+
+  // Mostra imediatamente no display LCD que o cartão foi reconhecido e exibe seu código
+  atualizarLCD("Cartao Lido!", "UID: " + uid);
+
+  // Envia o código pela porta USB para o Python ler no formato "RFID:XXXXXXXX"
+  Serial.print("RFID:");
+  Serial.println(uid); // 'println' adiciona o '\n' no final, avisando ao Python que a linha acabou
+
+  // Finaliza a comunicação com o cartão atual para evitar erros de leitura
+  rfid.PICC_HaltA();
+  rfid.PCD_StopCrypto1();
+  
+  // Pausa o Arduino por 1 segundo (1000ms) para evitar que o mesmo cartão seja lido várias vezes seguidas
+  delay(1000);
+
+
+
